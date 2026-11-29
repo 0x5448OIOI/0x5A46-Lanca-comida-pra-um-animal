@@ -5244,6 +5244,234 @@ task.spawn(function()
 end)
 end)()
 
+--==================================================================
+-- ABA DO JOGO  ·  Skins  (Lançar comida para animais)
+--   medido em 2026-11-28:
+--   - ReplicatedStorage.Animals: 286 modelos (so RootPart + Bounds).
+--   - AnimalUtil.Create(nome) clona; StudioPieces.Sync(modelo) monta
+--     as partes visiveis (Tiger: 10 partes em ~4s).
+--   - Anim_Idle / Anim_Walk sao atributos do modelo; Animator dentro
+--     do AnimationController toca os dois.
+--   - Pivo do modelo: cabeca no -Z (frente), igual ao personagem.
+--   So no seu cliente: os outros continuam vendo seu boneco.
+--==================================================================
+;(function()
+local P = ENV.Painel5A46
+local VER = (ENV.__SKINS_VER or 0) + 1
+ENV.__SKINS_VER = VER
+local function vivo() return ENV.__SKINS_VER == VER and P.souAtual() end
+
+if game.PlaceId ~= 120219252362013 then return end
+
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local LP = Players.LocalPlayer
+local AnimalUtil = require(RS.Shared.AnimalUtil)
+local StudioPieces = require(RS.Shared.StudioPieces)
+
+-- lista em ordem alfabetica, lida do proprio jogo
+local NOMES = {}
+for _, m in ipairs(RS:WaitForChild("Animals"):GetChildren()) do
+	if m:IsA("Model") then table.insert(NOMES, m.Name) end
+end
+table.sort(NOMES, function(a, b) return a:lower() < b:lower() end)
+
+local Cfg = { bicho = NOMES[1], escala = 1, anim = true, ligado = false }
+local Est = { modelo = nil, conn = nil, idle = nil, walk = nil, baixo = 0, msg = "desligado" }
+
+-------------------------------------------------------------- personagem
+local function esconderBoneco(char, sumir)
+	if not char then return end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") or d:IsA("Decal") then
+			d.LocalTransparencyModifier = sumir and 1 or 0
+		end
+	end
+end
+
+local function tirarSkin()
+	if Est.conn then Est.conn:Disconnect() Est.conn = nil end
+	if Est.modelo then pcall(function() Est.modelo:Destroy() end) Est.modelo = nil end
+	Est.idle, Est.walk = nil, nil
+	esconderBoneco(LP.Character, false)
+end
+
+local function carregarAnim(modelo, id)
+	local ctl = modelo:FindFirstChildWhichIsA("AnimationController", true)
+	local ator = ctl and ctl:FindFirstChildOfClass("Animator")
+	if not (ator and id) then return nil end
+	local a = Instance.new("Animation")
+	a.AnimationId = "rbxassetid://" .. tostring(id)
+	local ok, t = pcall(function() return ator:LoadAnimation(a) end)
+	if ok and t then t.Looped = true return t end
+	return nil
+end
+
+-- monta o bicho e prende no personagem (segue todo frame)
+local montando = 0
+local function vestir()
+	montando = montando + 1
+	local meu = montando
+	tirarSkin()
+	local char = LP.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum) then Est.msg = "sem personagem" return end
+
+	Est.msg = "montando " .. Cfg.bicho .. "..."
+	local ok, m = pcall(AnimalUtil.Create, Cfg.bicho)
+	if not ok or not m then Est.msg = "nao achei o modelo " .. tostring(Cfg.bicho) return end
+	m.Name = "Skin_0x5A46"
+	m.Parent = workspace
+	pcall(StudioPieces.Sync, m)
+	-- espera as partes chegarem (no teste: ~4s no Tiger)
+	local t0 = os.clock()
+	while os.clock() - t0 < 10 do
+		if montando ~= meu or not vivo() then pcall(function() m:Destroy() end) return end
+		local vis = 0
+		for _, d in ipairs(m:GetDescendants()) do
+			if d:IsA("BasePart") and d.Transparency < 1 then vis = vis + 1 end
+		end
+		if vis > 0 then break end
+		task.wait(0.25)
+	end
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BasePart") then d.CanCollide, d.CanTouch, d.CanQuery = false, false, false end
+	end
+	pcall(function() m:ScaleTo(Cfg.escala) end)
+
+	local cf, size = m:GetBoundingBox()
+	Est.baixo = m.PrimaryPart.Position.Y - (cf.Position.Y - size.Y / 2)
+	Est.modelo = m
+	Est.idle = carregarAnim(m, m:GetAttribute("Anim_Idle"))
+	Est.walk = carregarAnim(m, m:GetAttribute("Anim_Walk"))
+	if Cfg.anim and Est.idle then Est.idle:Play() end
+
+	Est.conn = RunService.RenderStepped:Connect(function()
+		if not vivo() or not m.Parent or not hrp.Parent then return end
+		esconderBoneco(char, true)
+		local chao = hrp.Position.Y - hum.HipHeight - hrp.Size.Y / 2
+		local look = hrp.CFrame.LookVector
+		look = Vector3.new(look.X, 0, look.Z)
+		if look.Magnitude < 1e-3 then look = Vector3.new(0, 0, -1) end
+		local p = Vector3.new(hrp.Position.X, chao + Est.baixo, hrp.Position.Z)
+		m:PivotTo(CFrame.lookAt(p, p + look.Unit))
+		if Cfg.anim and Est.walk and Est.idle then
+			local anda = hum.MoveDirection.Magnitude > 0.1
+			if anda and not Est.walk.IsPlaying then Est.walk:Play() Est.idle:Stop()
+			elseif not anda and Est.walk.IsPlaying then Est.walk:Stop() Est.idle:Play() end
+		end
+	end)
+	Est.msg = "voce e um " .. Cfg.bicho
+end
+
+local function reaplicar() if Cfg.ligado then task.spawn(vestir) end end
+
+-- morreu / respawn: veste de novo
+local conChar = LP.CharacterAdded:Connect(function()
+	if not vivo() then return end
+	task.wait(1)
+	reaplicar()
+end)
+
+-------------------------------------------------------------- aba
+do
+	local setId = setthreadidentity or set_thread_identity or (syn and syn.set_thread_identity)
+	if setId then pcall(setId, 8) end
+end
+local aba = P.Tab("Skins", "person")
+local Theme, new, corner, stroke = P.Theme, P.new, P.corner, P.stroke
+
+local s = aba:Section("Virar bicho", "so voce ve a skin", 1)
+local tgl = s:Toggle({ Name = "Usar skin de bicho", Default = false, Bell = false,
+	Keybind = { Key = Enum.KeyCode.F10 },
+	Callback = function(on)
+		Cfg.ligado = on
+		if on then task.spawn(vestir) else montando = montando + 1 tirarSkin() Est.msg = "desligado" end
+	end })
+s:Slider({ Name = "Tamanho", Min = 0.3, Max = 6, Default = 1, Decimals = 1, Suffix = "x",
+	Callback = function(v)
+		Cfg.escala = v
+		local m = Est.modelo
+		if m then
+			pcall(function() m:ScaleTo(v) end)
+			local cf, size = m:GetBoundingBox()
+			Est.baixo = m.PrimaryPart.Position.Y - (cf.Position.Y - size.Y / 2)
+		end
+	end })
+s:Toggle({ Name = "Animacao de andar", Default = true, Bell = false,
+	Callback = function(on)
+		Cfg.anim = on
+		if not on then
+			if Est.walk then Est.walk:Stop() end
+			if Est.idle then Est.idle:Stop() end
+		elseif Est.idle then Est.idle:Play() end
+	end })
+s:Button({ Name = "Bicho aleatorio", Callback = function()
+	Cfg.bicho = NOMES[math.random(1, #NOMES)]
+	if Cfg.ligado then task.spawn(vestir) else tgl:Set(true) end
+end })
+local status = s:Info("...", 40)
+
+-- lista com busca (286 bichos nao cabem num dropdown)
+local l = aba:Section("Escolher bicho", #NOMES .. " bichos do jogo", 2)
+local busca = l:Input({ Name = "Buscar", Placeholder = "ex: dragon, wolf, tiger" })
+local caixa = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 230), BackgroundTransparency = 1, Parent = l.Frame,
+})
+local lista = new("ScrollingFrame", {
+	Size = UDim2.fromScale(1, 1), BackgroundColor3 = Theme.Field, BackgroundTransparency = 0.3,
+	BorderSizePixel = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.Stroke, Parent = caixa,
+})
+corner(9, lista)
+stroke(Theme.Stroke, lista, 1, 0.4)
+P.pad(lista, 4, 6, 4, 4)
+P.list(lista, 2)
+
+local botoes = {}
+local function marcar()
+	for nome, b in pairs(botoes) do
+		local sel = nome == Cfg.bicho
+		b.BackgroundTransparency = sel and 0 or 1
+		b.TextColor3 = sel and Theme.Text or Theme.SubText
+	end
+end
+for i, nome in ipairs(NOMES) do
+	local b = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = Theme.Hover, BackgroundTransparency = 1,
+		AutoButtonColor = false, Font = Enum.Font.GothamMedium, Text = "  " .. nome, TextSize = 12,
+		TextColor3 = Theme.SubText, TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = i, Parent = lista,
+	})
+	corner(6, b)
+	b.MouseButton1Click:Connect(function()
+		Cfg.bicho = nome
+		marcar()
+		if Cfg.ligado then task.spawn(vestir) else tgl:Set(true) end
+	end)
+	botoes[nome] = b
+end
+marcar()
+busca:GetPropertyChangedSignal("Text"):Connect(function()
+	local q = busca.Text:lower()
+	for nome, b in pairs(botoes) do
+		b.Visible = q == "" or nome:lower():find(q, 1, true) ~= nil
+	end
+end)
+
+-------------------------------------------------------------- loop
+task.spawn(function()
+	while vivo() do
+		status.set(string.format("<b>%s</b>  ·  escolhido: %s  ·  %.1fx", Est.msg, Cfg.bicho, Cfg.escala))
+		task.wait(0.3)
+	end
+	montando = montando + 1
+	tirarSkin()
+	pcall(function() conChar:Disconnect() end)
+end)
+end)()
+
 win:Notify({ Title = "0x5A46", Text = "painel carregado · v" .. MINHA_VERSAO, Duration = 5 })
 
 print("=========================================")
