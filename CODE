@@ -4885,7 +4885,6 @@ local LINHA = Vector3.new(-0.45, 5.5, -22.08)
 -------------------------------------------------------------- estado
 local Cfg = {
 	perfeito = false, autoThrow = false, forcaMax = true,
-	autoEquip = false, autoStand = false, autoOffline = false, autoFree = false,
 	voltarLinha = true, espera = 0.5,
 }
 local Ult = { dist = 0, area = "-", bicho = "-", raridade = "-", acc = 0, total = 0, melhor = 0 }
@@ -4996,29 +4995,6 @@ sForca:Info("A precisao e a forca sao conferidas no <b>servidor</b>. " ..
 	"O jeito de ficar mais forte e subir de nivel: <b>+5 de forca por nivel</b>. " ..
 	"PERFECT + auto = mais distancia e mais XP.", 92)
 
-local sPlot = aba:Section("Fazenda", "bichos, stand e brindes", 2)
-sPlot:Toggle({ Name = "Auto equipar melhores", Default = false, Bell = false,
-	Callback = function(on) Cfg.autoEquip = on end })
-sPlot:Toggle({ Name = "Auto melhorar stand", Default = false, Bell = false,
-	Callback = function(on) Cfg.autoStand = on end })
-sPlot:Toggle({ Name = "Auto coletar offline", Default = false, Bell = false,
-	Callback = function(on) Cfg.autoOffline = on end })
-sPlot:Toggle({ Name = "Auto brinde gratis da loja", Default = false, Bell = false,
-	Callback = function(on) Cfg.autoFree = on end })
-sPlot:Divider()
-sPlot:Button({ Name = "Equipar melhores agora", Callback = function()
-	local r = invocar("Plot_EquipBest")
-	P.notify("Fazenda", r.Ok and "equipado" or ("nao: " .. tostring(r.Reason)), 2)
-end })
-sPlot:Button({ Name = "Melhorar cerca", Callback = function()
-	local r = invocar("Plot_UpgradeFence")
-	P.notify("Fazenda", r.Ok and "cerca melhorada" or ("nao: " .. tostring(r.Reason)), 2)
-end })
-sPlot:Button({ Name = "Vender todos (menos evento)", Callback = function()
-	local r = invocar("Plot_SellAll", { KeepEventOnly = true })
-	P.notify("Fazenda", r.Ok and "vendido" or ("nao: " .. tostring(r.Reason)), 3)
-end })
-
 local sStatus = aba:Section("Status", nil, 2)
 local status = sStatus:Info("...", 118)
 
@@ -5046,12 +5022,6 @@ task.spawn(function()
 	while vivo() do
 		local agora = os.clock()
 		if Cfg.forcaMax and agora - tForca > 10 then tForca = agora pedirForcaMax() end
-		if not ClientState.Busy then
-			if Cfg.autoEquip then invocar("Plot_EquipBest") end
-			if Cfg.autoStand then invocar("Stand_Upgrade") end
-			if Cfg.autoOffline then invocar("Offline_Claim") end
-			if Cfg.autoFree then invocar("Shop_ClaimFree") end
-		end
 		task.wait(5)
 	end
 end)
@@ -5470,6 +5440,338 @@ task.spawn(function()
 	tirarSkin()
 	pcall(function() conChar:Disconnect() end)
 end)
+end)()
+
+--==================================================================
+-- ABA DO JOGO  ·  Fazenda  (Lançar comida para animais)
+--   medido em 2026-11-29:
+--   - Bicho salvo: DataController "Animals"[id] = { ModelName, Placed,
+--     Mutation?, Favorite?, Size? }. Raridade vem de
+--     AnimalEconomy.Get(ModelName).Rarity (RarityConfig.List: 14 niveis).
+--   - Plot_SellAnimal(id) vende um; o jogo pula Placed / Favorite /
+--     EggsConfig.RequiresIndividualSale (esses usam Sell_Protected).
+--   - Egg_Place(EggKey, posicao no chao do plot). Chao = workspace.Plots[n].
+--   - IndexRewardsController.State(chave) == "Claim" -> .Claim(chave).
+--   - Shop_Buy(i) so perto da FoodShop (+Z da caixa); Shop_Equip(i) de
+--     qualquer lugar. Bait sobe com o indice da comida.
+--==================================================================
+;(function()
+local P = ENV.Painel5A46
+local VER = (ENV.__FAZENDA_VER or 0) + 1
+ENV.__FAZENDA_VER = VER
+local function vivo() return ENV.__FAZENDA_VER == VER and P.souAtual() end
+
+if game.PlaceId ~= 120219252362013 then return end
+
+local RS = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local C = LP:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("Controllers")
+local Remotes = require(RS.Shared.Remotes)
+local DataCtl = require(C.DataController)
+local ClientState = require(C.ClientState)
+local IndexCtl = require(C.IndexRewardsController)
+local AnimalEconomy = require(RS.Config.AnimalEconomy)
+local RarityConfig = require(RS.Config.RarityConfig)
+local EggsConfig = require(RS.Config.EggsConfig)
+local FoodsConfig = require(RS.Config.FoodsConfig)
+local IndexCfg = require(RS.Config.IndexRewardsConfig)
+local invOrig = ENV.__RInvOriginal or Remotes.Invoke
+
+local function invocar(nome, ...)
+	local ok, r = pcall(invOrig, nome, ...)
+	if ok and type(r) == "table" then return r end
+	return { Ok = false, Reason = ok and "sem resposta" or tostring(r) }
+end
+
+-- nomes de raridade na ordem do jogo (Common = 1 ... Astral = 14)
+local RARIDADES = {}
+for i, r in ipairs(RarityConfig.List) do RARIDADES[i] = r.Name end
+local function nivelRaridade(nome)
+	for i, n in ipairs(RARIDADES) do if n == nome then return i end end
+	return #RARIDADES + 1   -- desconhecida: trata como rara (nao vende)
+end
+
+local Cfg = {
+	vender = false, limite = "Uncommon", manterMutados = true,
+	stand = false, cerca = false, equipar = false,
+	ovos = false, offline = false, gratis = false, indice = false,
+	comprarComida = false, melhorComida = false,
+	intervalo = 5,
+}
+local Log = { vendidos = 0, dinheiro = 0, ovos = 0, indice = 0, comidas = 0, ultimo = "-" }
+
+-------------------------------------------------------------- venda
+local function paraVender()
+	local lim = nivelRaridade(Cfg.limite)
+	local lista = {}
+	for id, e in pairs(DataCtl:Get("Animals") or {}) do
+		if not e.Placed and not e.Favorite and not EggsConfig.RequiresIndividualSale(e)
+			and not (Cfg.manterMutados and e.Mutation) then
+			local info = AnimalEconomy.Get(e.ModelName)
+			if info and nivelRaridade(info.Rarity) <= lim then
+				table.insert(lista, { id = id, nome = e.ModelName, rar = info.Rarity })
+			end
+		end
+	end
+	return lista
+end
+
+local function venderAgora()
+	local n, total = 0, 0
+	for _, b in ipairs(paraVender()) do
+		if not vivo() then break end
+		local r = invocar("Plot_SellAnimal", b.id)
+		if r.Ok then n = n + 1 total = total + (tonumber(r.Money) or 0) end
+		task.wait(0.15)
+	end
+	Log.vendidos, Log.dinheiro = Log.vendidos + n, Log.dinheiro + total
+	if n > 0 then Log.ultimo = "vendeu " .. n .. " bicho(s)" end
+	return n
+end
+
+-------------------------------------------------------------- ovos
+local function chaoDoPlot()
+	local plots = workspace:FindFirstChild("Plots")
+	local plot = plots and plots:FindFirstChild(tostring(LP:GetAttribute("PlotIndex")))
+	if plot and plot:IsA("BasePart") then return plot end
+	return nil
+end
+
+local function colocarOvos()
+	local chao = chaoDoPlot()
+	if not chao then return end
+	local mochila = LP:FindFirstChildOfClass("Backpack")
+	local ovos = {}
+	for _, lugar in ipairs({ mochila, LP.Character }) do
+		if lugar then
+			for _, t in ipairs(lugar:GetChildren()) do
+				if t:IsA("Tool") and t:GetAttribute("EggKey") then table.insert(ovos, t:GetAttribute("EggKey")) end
+			end
+		end
+	end
+	for _, chave in ipairs(ovos) do
+		-- ponto aleatorio no topo do chao, longe da borda
+		for _ = 1, 6 do
+			local x = (math.random() - 0.5) * chao.Size.X * 0.7
+			local z = (math.random() - 0.5) * chao.Size.Z * 0.7
+			local pos = (chao.CFrame * CFrame.new(x, chao.Size.Y / 2, z)).Position
+			local r = invocar("Egg_Place", chave, pos)
+			if r.Ok then Log.ovos = Log.ovos + 1 Log.ultimo = "colocou ovo " .. tostring(chave) break end
+			if r.Reason == "Full" then return end
+			task.wait(0.1)
+		end
+	end
+end
+
+-------------------------------------------------------------- indice
+local function pegarIndice()
+	for _, col in ipairs(IndexCfg.Collections) do
+		local ok, st = pcall(IndexCtl.State, col.Key)
+		if ok and st == "Claim" then
+			local r = invocar("IndexRewards_Claim", col.Key)
+			if r.Ok then Log.indice = Log.indice + 1 Log.ultimo = "pegou indice " .. col.Key end
+		end
+	end
+end
+
+-------------------------------------------------------------- comida
+local function tenhoComida(i) return DataCtl:GetPath("OwnedFoods." .. i) == true end
+local function melhorComidaMinha()
+	local melhor
+	for i = 1, #FoodsConfig.List do if tenhoComida(i) then melhor = i end end
+	return melhor
+end
+local function equiparMelhorComida()
+	local m = melhorComidaMinha()
+	if m and DataCtl:Get("EquippedFood") ~= m then invocar("Shop_Equip", m) end
+end
+-- compra a proxima comida que voce ainda nao tem, se der dinheiro
+local function comprarProxima()
+	local dinheiro = tonumber(DataCtl:Get("Money")) or 0
+	local alvo
+	for i, f in ipairs(FoodsConfig.List) do
+		if not tenhoComida(i) and not FoodsConfig.IsLocked(i) then alvo = { i = i, f = f } break end
+	end
+	if not alvo or (tonumber(alvo.f.Price) or math.huge) > dinheiro then return end
+	local loja = workspace:FindFirstChild("LocalPlotProps") and workspace.LocalPlotProps:FindFirstChild("FoodShop")
+	local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+	if not (loja and hrp) or ClientState.Busy then return end
+	local volta = hrp.CFrame
+	local cf, size = loja:GetBoundingBox()
+	hrp.CFrame = CFrame.new(cf.Position.X, hrp.Position.Y, cf.Position.Z + size.Z / 2 + 3)
+	task.wait(0.4)
+	local r = invocar("Shop_Buy", alvo.i)
+	hrp.CFrame = volta
+	if r.Ok then
+		Log.comidas = Log.comidas + 1
+		Log.ultimo = "comprou " .. tostring(alvo.f.Name)
+		equiparMelhorComida()
+	end
+end
+
+-------------------------------------------------------------- aba
+do
+	local setId = setthreadidentity or set_thread_identity or (syn and syn.set_thread_identity)
+	if setId then pcall(setId, 8) end
+end
+local aba = P.Tab("Fazenda", "box")
+
+local sv = aba:Section("Vender", "so bicho guardado, nunca o do plot", 1)
+sv:Toggle({ Name = "Auto vender", Default = false, Bell = false,
+	Callback = function(on) Cfg.vender = on end })
+sv:Dropdown({ Name = "Vender ate a raridade", Items = RARIDADES, Default = Cfg.limite,
+	Callback = function(v) Cfg.limite = v end })
+sv:Toggle({ Name = "Manter mutados (Gold, Diamond...)", Default = true, Bell = false,
+	Callback = function(on) Cfg.manterMutados = on end })
+local previa = sv:Info("...", 40)
+sv:Button({ Name = "Vender agora", Callback = function()
+	local n = venderAgora()
+	P.notify("Fazenda", n > 0 and ("vendeu " .. n) or "nada pra vender", 3)
+end })
+
+local sm = aba:Section("Melhorias", "gasta dinheiro sozinho", 1)
+sm:Toggle({ Name = "Auto melhorar stand", Default = false, Bell = false, Callback = function(on) Cfg.stand = on end })
+sm:Toggle({ Name = "Auto melhorar cerca", Default = false, Bell = false, Callback = function(on) Cfg.cerca = on end })
+sm:Toggle({ Name = "Auto equipar melhores bichos", Default = false, Bell = false, Callback = function(on) Cfg.equipar = on end })
+sm:Slider({ Name = "Intervalo", Min = 2, Max = 30, Default = Cfg.intervalo, Suffix = "s",
+	Callback = function(v) Cfg.intervalo = v end })
+
+local sc = aba:Section("Comida", "mais Bait = mais sorte", 2)
+sc:Toggle({ Name = "Auto comprar proxima comida", Default = false, Bell = false,
+	Callback = function(on) Cfg.comprarComida = on end })
+sc:Toggle({ Name = "Sempre usar a melhor comida", Default = false, Bell = false,
+	Callback = function(on) Cfg.melhorComida = on if on then equiparMelhorComida() end end })
+
+local sr = aba:Section("Recompensas", nil, 2)
+sr:Toggle({ Name = "Auto colocar ovos", Default = false, Bell = false, Callback = function(on) Cfg.ovos = on end })
+sr:Toggle({ Name = "Auto pegar recompensa do Indice", Default = false, Bell = false, Callback = function(on) Cfg.indice = on end })
+sr:Toggle({ Name = "Auto coletar offline", Default = false, Bell = false, Callback = function(on) Cfg.offline = on end })
+sr:Toggle({ Name = "Auto brinde gratis da loja", Default = false, Bell = false, Callback = function(on) Cfg.gratis = on end })
+
+local sStatus = aba:Section("Status", nil, 2)
+local status = sStatus:Info("...", 110)
+
+-------------------------------------------------------------- loops
+task.spawn(function()
+	while vivo() do
+		if not ClientState.Busy then
+			if Cfg.vender then venderAgora() end
+			if Cfg.stand then invocar("Stand_Upgrade") end
+			if Cfg.cerca then invocar("Plot_UpgradeFence") end
+			if Cfg.equipar then invocar("Plot_EquipBest") end
+			if Cfg.ovos then colocarOvos() end
+			if Cfg.indice then pegarIndice() end
+			if Cfg.offline then invocar("Offline_Claim") end
+			if Cfg.gratis then invocar("Shop_ClaimFree") end
+			if Cfg.comprarComida then comprarProxima() end
+			if Cfg.melhorComida then equiparMelhorComida() end
+		end
+		local t0 = os.clock()
+		while vivo() and os.clock() - t0 < Cfg.intervalo do task.wait(0.5) end
+	end
+end)
+
+task.spawn(function()
+	while vivo() do
+		local lista = paraVender()
+		previa.set(string.format("Hoje venderia <b>%d</b> bicho(s) ate <b>%s</b>", #lista, Cfg.limite))
+		local m = melhorComidaMinha()
+		status.set(string.format(
+			"Vendidos: <b>%d</b>  ·  $%s\n" ..
+			"Ovos colocados: <b>%d</b>  ·  Indice: <b>%d</b>\n" ..
+			"Comidas compradas: <b>%d</b>\n" ..
+			"Comida atual: %s\n" ..
+			"Ultimo: %s",
+			Log.vendidos, tostring(math.floor(Log.dinheiro)), Log.ovos, Log.indice, Log.comidas,
+			m and tostring(FoodsConfig.List[DataCtl:Get("EquippedFood") or m].Name) or "-", Log.ultimo))
+		task.wait(1)
+	end
+end)
+end)()
+
+--==================================================================
+-- ABA DO JOGO  ·  Cosmeticos (todos veem)
+--   O servidor confere posse: Shop_Equip, BaseSkins_Equip e
+--   IndexRewards_Equip devolvem "NotOwned" pra item que nao e seu
+--   (testado 2026-11-29). Aqui so troca entre o que voce ja tem.
+--==================================================================
+;(function()
+local P = ENV.Painel5A46
+local VER = (ENV.__COSM_VER or 0) + 1
+ENV.__COSM_VER = VER
+local function vivo() return ENV.__COSM_VER == VER and P.souAtual() end
+
+if game.PlaceId ~= 120219252362013 then return end
+
+local RS = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local C = LP:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("Controllers")
+local Remotes = require(RS.Shared.Remotes)
+local DataCtl = require(C.DataController)
+local FoodsConfig = require(RS.Config.FoodsConfig)
+local IndexCfg = require(RS.Config.IndexRewardsConfig)
+local BaseSkins = require(RS.Config.BaseSkinsConfig)
+local IndexShared = require(RS.Shared.IndexRewards)
+local invOrig = ENV.__RInvOriginal or Remotes.Invoke
+
+local function invocar(nome, ...)
+	local ok, r = pcall(invOrig, nome, ...)
+	if ok and type(r) == "table" then return r end
+	return { Ok = false, Reason = ok and "sem resposta" or tostring(r) }
+end
+local function aviso(o, r) P.notify("Cosmeticos", r.Ok and (o .. " equipado") or ("nao: " .. tostring(r.Reason)), 3) end
+
+-- listas do que voce tem agora
+local function minhasComidas()
+	local t = {}
+	for i, f in ipairs(FoodsConfig.List) do
+		if DataCtl:GetPath("OwnedFoods." .. i) == true then table.insert(t, f.Name) end
+	end
+	return t
+end
+local function meusTrails()
+	local t = { "Nenhum" }
+	local dados = DataCtl:GetPlayerData() or {}
+	for _, col in ipairs(IndexCfg.Collections) do
+		local ok, tem = pcall(IndexShared.IsClaimed, dados, col.Key)
+		if ok and tem and col.Trail then table.insert(t, col.Trail) end
+	end
+	return t
+end
+local function minhasBases()
+	local t = { "Padrao" }
+	local dados = DataCtl:Get("BaseSkins") or {}
+	for _, s in ipairs(BaseSkins.List) do
+		local chave = type(s) == "table" and (s.Key or s.Name) or s
+		if type(dados.Owned) == "table" and dados.Owned[chave] then table.insert(t, chave) end
+	end
+	return t
+end
+local function indiceComida(nome)
+	for i, f in ipairs(FoodsConfig.List) do if f.Name == nome then return i end end
+end
+
+do
+	local setId = setthreadidentity or set_thread_identity or (syn and syn.set_thread_identity)
+	if setId then pcall(setId, 8) end
+end
+local aba = P.Tab("Cosmeticos", "sparkle")
+
+local s = aba:Section("Equipar (todos veem)", "so o que voce ja tem", 1)
+local comidas, trails, bases = minhasComidas(), meusTrails(), minhasBases()
+s:Dropdown({ Name = "Comida (" .. #comidas .. ")", Items = comidas, Default = comidas[#comidas],
+	Callback = function(v) local i = indiceComida(v) if i then aviso(v, invocar("Shop_Equip", i)) end end })
+s:Dropdown({ Name = "Trail do Indice (" .. (#trails - 1) .. ")", Items = trails, Default = "Nenhum",
+	Callback = function(v) aviso(v, invocar("IndexRewards_Equip", v == "Nenhum" and "" or v)) end })
+s:Dropdown({ Name = "Skin da base (" .. (#bases - 1) .. ")", Items = bases, Default = "Padrao",
+	Callback = function(v) aviso(v, invocar("BaseSkins_Equip", v == "Padrao" and "" or v)) end })
+s:Info("O servidor confere se o item e seu: item que voce nao tem volta " ..
+	"<b>NotOwned</b>. Pra ganhar trail, complete coleções do Indice " ..
+	"(a aba Fazenda pega sozinha). As listas leem o que voce tinha ao abrir o painel.", 74)
+
+local l = aba:Section("Skin de bicho", "so voce ve", 2)
+l:Info("A skin de virar bicho fica na aba <b>Skins</b>. Ela e local: " ..
+	"os outros continuam vendo seu boneco normal.", 52)
 end)()
 
 win:Notify({ Title = "0x5A46", Text = "painel carregado · v" .. MINHA_VERSAO, Duration = 5 })
